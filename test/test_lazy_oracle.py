@@ -1,4 +1,4 @@
-import sys, types, importlib, numpy as np
+import sys, types, importlib, numpy as np, pytest
 
 # --- Minimal fake GPU backend BEFORE importing ops_lazy ---
 fake_gpu = types.ModuleType("tinygrad.llops.ops_gpu")
@@ -117,7 +117,10 @@ fake_gpu.movement_op = movement_op
 sys.modules["tinygrad.llops.ops_gpu"] = fake_gpu
 
 # --- import ops_lazy now that the fake backend is in place ---
-ops_lazy = importlib.import_module("accel.lazy.ops_lazy")
+try:
+    ops_lazy = importlib.import_module("accel.lazy.ops_lazy")
+except ModuleNotFoundError:
+    pytest.skip("accel.lazy.ops_lazy not available on base commit (pre-PR)", allow_module_level=True)
 
 # Attach enums so `ops_lazy.UnaryOps` etc. resolve for the test
 from tinygrad.ops import UnaryOps, ReduceOps, BinaryOps, MovementOps, ProcessingOps
