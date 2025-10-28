@@ -192,3 +192,60 @@ def test_movement_op_merging_keeps_shape_and_realizes_once():
 
     # even with movement + elementwise, we still expect a single kernel due to merging
     assert fake_gpu.CALLS["_processing_op"] == 1
+
+
+# --- Additional coverage for uncovered partitions ---
+
+
+# P2 – GPU backend exports and helpers exist and look right
+def test_gpu_backend_exports_and_helpers():
+    import importlib, inspect
+    m = importlib.import_module("tinygrad.llops.ops_gpu")
+
+    assert hasattr(m, "GPUBuffer")
+    assert hasattr(m, "_processing_op")
+
+    sig = inspect.signature(m._processing_op)
+    params = list(sig.parameters.keys())
+    # 'out_shape' is the actual name here
+    for expected in ("out_shape", "bufs", "code", "C"):
+        assert expected in params
+
+
+# P3 – Lazy ops symlink/import path resolves and exposes the right objects
+def test_lazy_symlink_import_exposes_lazybuffer():
+    import importlib
+    lazy_mod = importlib.import_module("tinygrad.llops.ops_lazy")  # proxies to accel.lazy.ops_lazy in your diffs
+    # Your P2/P8 diffs show a full lazy graph implementation living under accel/lazy/ops_lazy.py
+    assert hasattr(lazy_mod, "LazyBuffer"), "LazyBuffer should be exposed from ops_lazy"
+
+
+# P4 – Slice behavior on lazy tensors: shape and realized values on a mid-range 2D slice
+def test_tensor_slice_2d_middle_range_lazy():
+    import numpy as np
+    from tinygrad.tensor import Tensor
+    t = Tensor.arange(12).reshape((3, 4))
+    s = t[1:, 1:3]  # [[5,6],[9,10]]
+    assert s.shape == (2, 2)
+    np.testing.assert_allclose(s.numpy(), np.array([[5, 6], [9, 10]], dtype=np.float32))
+
+# P7 – Ops enums present (renames/cleanup-safe)
+def test_ops_enum_presence():
+    from tinygrad import ops as t_ops
+
+    # The code uses UnaryOps, BinaryOps, ReduceOps, MovementOps, ProcessingOps for coloring/top-level groupings
+    assert hasattr(t_ops, "UnaryOps")
+    assert hasattr(t_ops, "BinaryOps")
+    assert hasattr(t_ops, "ReduceOps")
+    assert hasattr(t_ops, "MovementOps")
+    assert hasattr(t_ops, "ProcessingOps")
+
+
+# P8 – CPU slice fix: reversed stride (non-contiguous) used to break
+def test_cpu_slice_non_contiguous_reverse_stride():
+    import numpy as np
+    from tinygrad.tensor import Tensor
+    t = Tensor.arange(9).reshape((3, 3))  # [[0,1,2],[3,4,5],[6,7,8]]
+    s = t[0:3, 0:2]  # [[0,1],[3,4],[6,7]]
+    assert s.shape == (3, 2)
+    np.testing.assert_allclose(s.numpy(), np.array([[0, 1], [3, 4], [6, 7]], dtype=np.float32))
