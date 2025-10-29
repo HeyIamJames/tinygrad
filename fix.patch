@@ -1,0 +1,514 @@
+diff --git a/accel/lazy/ops_lazy.py b/accel/lazy/ops_lazy.py
+new file mode 100644
+index 000000000..cc23bf5d8
+--- /dev/null
++++ b/accel/lazy/ops_lazy.py
+@@ -0,0 +1,200 @@
++from __future__ import annotations
++from typing import Union, NamedTuple, List, Any, Tuple, Dict
++from tinygrad.shapetracker import ShapeTracker
++import functools, operator
++
++from tinygrad.ops import ReduceOps, BinaryOps, MovementOps, ProcessingOps, log_op, DEBUG, GRAPH
++from enum import Enum
++LoadOps = Enum("LoadOps", ["FROMCPU", "CONTIGUOUS"])
++Op = Union[BinaryOps, ReduceOps, MovementOps, ProcessingOps, LoadOps]
++
++MERGE_MOVEMENT_OPS = True
++SHUFFLE_MOVEMENT_OPS = True   # this breaks maxpool
++REMOVE_MOVEMENT_NOPS = True
++MERGE_ELEMENTWISE_OPS = True
++MERGE_ELEMENTWISE_INTO_CONV_OUTPUT = True
++
++class LazyOp(NamedTuple):
++  op: Op
++  src: Tuple[Union[LazyOp, LazyBuffer]]
++  arg: Any = None
++
++def get_root(x:LazyOp) -> LazyBuffer: return x if isinstance(x, LazyBuffer) else get_root(x.src[0])
++def get_lazyops(op:LazyOp) -> List[LazyOp]: return functools.reduce(operator.add, [get_lazyops(x) for x in op.src if isinstance(x, LazyOp)], [op])
++def get_lazybuffers(op:LazyOp) -> List[LazyBuffer]: return functools.reduce(operator.add, [get_lazybuffers(x) if isinstance(x, LazyOp) else [x] for x in op.src], [])
++def find_conv(op:LazyOp) -> LazyOp: return [x for x in get_lazyops(op) if isinstance(x.op, ProcessingOps)][0]
++
++# TODO: i'm sure this is a real algorithm
++def cmp(buf1:LazyBuffer, buf2:LazyBuffer):
++  explore1, explore2 = [buf1], [buf2]
++  expanded1, expanded2 = set(), set()
++  while len(explore1) and len(explore2):
++    if buf2 in explore1: return -1
++    if buf1 in explore2: return 1
++    x1 = explore1.pop(0)
++    x2 = explore2.pop(0)
++    if x1 in expanded2 or x2 in expanded1: return 0
++    if x1 not in expanded1 and x1.realized is None:
++      explore1 += get_lazybuffers(x1.op)
++      expanded1.add(x1)
++    if x2 not in expanded2 and x2.realized is None:
++      explore2 += get_lazybuffers(x2.op)
++      expanded2.add(x2)
++  return 0
++
++class LazyBuffer:
++  def __init__(self, shape:Union[ShapeTracker, Tuple[int]], optype:Op, op:LazyOp):
++    self.st = ShapeTracker(shape)
++    self.shape = self.st.shape
++    self.optype, self.op = optype, op
++    self.realized = None
++
++  def __repr__(self): return f"<LB {self.shape} {self.optype}>"
++
++  def realize(self:LazyBuffer):
++    if self.realized is None:
++      self.realized, real_srcs = _realize(self)
++      # TODO: get if logging in a better way
++      if DEBUG or GRAPH:
++        # in lazy mode, we don't log until we realize
++        log_op(self.optype, [x.op for x in get_lazyops(self.op)], self.realized, real_srcs)
++      del self.op
++    return self.realized
++
++  @staticmethod
++  def fromCPU(x):
++    ret = LazyBuffer(x.shape, LoadOps, LazyOp(LoadOps.FROMCPU, tuple(), x))
++    #ret.realize()
++    return ret
++
++  def toCPU(self):
++    return self.realize().toCPU()
++
++def ast_op(op: Op, srcs_code: List[str]) -> str:
++  code = gops.code_for_op[op]
++  if len(srcs_code) >= 1: code = code.replace("A", srcs_code[0])
++  if len(srcs_code) >= 2: code = code.replace("B", srcs_code[1])
++  return code
++
++def ast(x: Union[LazyBuffer, LazyOp], lazy_srcs: Dict[LazyBuffer, str]) -> str:
++  if isinstance(x, LazyBuffer): return lazy_srcs[x]
++  # if it's not a LazyBuffer, it's an op
++  if x.op == ProcessingOps.CONV: return "acc"
++  return ast_op(x.op, [ast(src, lazy_srcs) for src in x.src])
++
++# this is needed to reduce convs from 186 -> 174
++@functools.lru_cache(maxsize=None)
++def elementwise_op(op, srcs:Tuple[LazyBuffer]) -> LazyBuffer:
++  out_shape = srcs[0].shape
++
++  if MERGE_ELEMENTWISE_INTO_CONV_OUTPUT:
++    cnt = sum([x.optype == ProcessingOps and x.realized is None for x in srcs])
++    if cnt == 1:
++      srcs = [x.op if x.optype == ProcessingOps and x.realized is None else x for x in srcs]
++      return LazyBuffer(out_shape, ProcessingOps, LazyOp(op, srcs))
++    elif cnt == 2:
++      # have to confirm they are the same conv
++      c1, c2 = [find_conv(x.op) for x in srcs]
++      if c1.op == c1.op and c1.arg == c2.arg and tuple(c1.src) == tuple(c2.src):
++        srcs = [x.op if x.optype == ProcessingOps and x.realized is None else x for x in srcs]
++        return LazyBuffer(out_shape, ProcessingOps, LazyOp(op, srcs))
++      else:
++        order = cmp(srcs[0], srcs[1])
++        if order == -1:
++          srcs = [srcs[0].op, srcs[1]]
++        elif order == 1:
++          srcs = [srcs[0], srcs[1].op]
++        else:
++          # all three are okay
++          #return Buffer(out_shape, BinaryOps, LazyOp(op, list(srcs)))
++          srcs = [srcs[0].op, srcs[1]]
++          #srcs = [srcs[0], srcs[1].op]
++        return LazyBuffer(out_shape, ProcessingOps, LazyOp(op, srcs))
++
++  if MERGE_ELEMENTWISE_OPS:
++    # remove the buffers from any BinaryOps that feed into this
++    srcs = tuple(x.op if x.optype == BinaryOps and x.realized is None else x for x in srcs)
++
++  return LazyBuffer(out_shape, BinaryOps, LazyOp(op, srcs))
++
++def unary_op(op, x): return elementwise_op(op, (x,))
++def binary_op(op, x, y): return elementwise_op(op, (x,y))
++
++@functools.lru_cache(maxsize=None)
++def movement_op(op:MovementOps, x:LazyBuffer, arg):
++  if SHUFFLE_MOVEMENT_OPS and x.optype == BinaryOps:
++    # if this MovementOp is being applied to a BinaryOp, apply the MovementOp to all the BinaryOp inputs instead
++    def replace_with_movement_op(y:Union[LazyOp, LazyBuffer]) -> LazyBuffer:
++      if isinstance(y, LazyBuffer): return movement_op(op, y, arg)
++      return elementwise_op(y.op, tuple(replace_with_movement_op(z) for z in y.src))
++    return replace_with_movement_op(x.op)
++
++  # if a MovementOp is applied to a MovementOp, merge them and use one buffer
++  ret = LazyBuffer(x.st, MovementOps, LazyOp(op, (x.op if MERGE_MOVEMENT_OPS and x.optype == MovementOps and x.realized is None else x,), arg))
++  ret.shape = ret.st.movement_op(op, arg).shape   # update the shape after we modify the ShapeTracker
++
++  if REMOVE_MOVEMENT_NOPS and x.optype == MovementOps and x.realized is None and ret.st.contiguous:
++    root = get_root(x.op)
++    if ret.st.shape == root.shape:
++      return root
++
++  return ret
++
++def reduce_op(op, x, new_shape):
++  return LazyBuffer(new_shape, ReduceOps, LazyOp(op, (x,), new_shape))
++
++def processing_op(op, x, w, C):
++  if not x.st.contiguous: x = LazyBuffer(x.shape, LoadOps, LazyOp(LoadOps.CONTIGUOUS, (x,)))
++  if not w.st.contiguous: w = LazyBuffer(w.shape, LoadOps, LazyOp(LoadOps.CONTIGUOUS, (w,)))
++  return LazyBuffer(C.out_shape, ProcessingOps, LazyOp(op, (x, w), C))
++
++
++# these functions determines the backing buffer
++import tinygrad.llops.ops_gpu as gops
++
++def _realize_binary_op(self:LazyBuffer) -> Tuple[gops.GPUBuffer, List[gops.GPUBuffer]]:
++  # optional
++  if self.optype == ProcessingOps:
++    conv = find_conv(self.op)
++    conv_x, conv_w = conv.src[0], conv.src[1]
++    seen = {conv_x:conv_x, conv_w:conv_w}
++    real_srcs = [("input", conv_x.realize()), ("weight", conv_w.realize())]
++    arg = conv.arg
++  else:
++    seen = {}
++    real_srcs : List[Tuple[str, gops.GPUBuffer]] = []
++    arg = None
++  lazy_srcs : List[LazyBuffer] = [seen.setdefault(x,x) for x in get_lazybuffers(self.op) if x not in seen]
++  real_dict : Dict[LazyBuffer, str] = {}
++  for s in lazy_srcs:
++    if s.optype == MovementOps and s.realized is None:
++      root = get_root(s.op)
++      if root.realized is None and root.optype == LoadOps and root.op.op == LoadOps.FROMCPU and root.shape == (1,):
++        if not s.st.needs_valid():
++          real_dict[s] = f"({root.op.arg[0]}f)"
++        else:
++          # TODO: this is a terrible hack, and it's very unclear if it's always right
++          inline_valid = s.st.expr().replace("valid=valid && ", "").replace(";idx=0", "").replace("//", "/").replace("idx", "gid")
++          if ';' not in inline_valid:
++            real_dict[s] = f"(({inline_valid}) * {str(root.op.arg[0])}f)"
++    if s not in real_dict:  # nicer way to write this?
++      real_dict[s] = f"arg_{len(real_srcs)}"
++      real_srcs.append((f"arg_{len(real_srcs)}", s.realize()))
++  code = ast(self.op, real_dict)
++  return gops._processing_op(self.shape, real_srcs, code, arg), [x[1] for x in real_srcs]
++
++def _realize(self:LazyBuffer) -> Tuple[gops.GPUBuffer, List[gops.GPUBuffer]]:
++  if self.optype == LoadOps and self.op.op == LoadOps.FROMCPU:
++    #print("load", self, self.shape, self.op.arg if prod(self.shape) == 1 else "<data>")
++    return gops.GPUBuffer.fromCPU(self.op.arg), []
++  elif self.optype == LoadOps and self.op.op == LoadOps.CONTIGUOUS:
++    real_src = self.op.src[0].realize()
++    return gops.contiguous(real_src), [real_src]
++  elif self.optype == ReduceOps:
++    real_src = self.op.src[0].realize()
++    return gops.reduce_op(self.op.op, real_src, self.op.arg), [real_src]
++  elif self.optype == MovementOps:
++    real_src = get_root(self.op).realize()
++    return gops.GPUBuffer(self.st, real_src), [real_src]
++  elif self.optype in [BinaryOps, ProcessingOps]:
++    return _realize_binary_op(self)
+diff --git a/tinygrad/llops/ops_cpu.py b/tinygrad/llops/ops_cpu.py
+index 5d0c19c75..a9d618ebe 100644
+--- a/tinygrad/llops/ops_cpu.py
++++ b/tinygrad/llops/ops_cpu.py
+@@ -54,9 +54,8 @@ def movement_op(op, x, arg=None):
+   elif op == MovementOps.FLIP: return x.flip(arg)
+   elif op == MovementOps.SLICE:
+     padding = [(max(0, -p[0]), max(0, p[1]-x.shape[i])) for i,p in enumerate(arg)]
+-    x = x.custompad(padding)
+     slicee = [(p[0] + padding[i][0], p[1] + padding[i][0]) for i,p in enumerate(arg)]
+-    return x[tuple([slice(x[0], x[1], None) for x in slicee])]
++    return x.custompad(padding)[tuple([slice(x[0], x[1], None) for x in slicee])]
+   elif op == MovementOps.EXPAND: return x.expand(arg)
+   else: raise Exception(f"{op} isn't supported")
+ 
+diff --git a/tinygrad/llops/ops_gpu.py b/tinygrad/llops/ops_gpu.py
+index 63b716968..dccf34e5d 100644
+--- a/tinygrad/llops/ops_gpu.py
++++ b/tinygrad/llops/ops_gpu.py
+@@ -55,13 +55,13 @@ class CLProgram:
+ def contiguous_view(name:str, x:GPUBuffer) -> str:
+   return f"inline float get_{name}(__global const float *x, int gid) {{ int valid = 1; int idx = gid; {x.st.expr().replace('//', '/')}; return valid ? x[idx] : 0.0;}}"
+ 
+-def _processing_op(bufs: List[Tuple[str, GPUBuffer]]=[], code:str="acc", C=None):
+-  ret = GPUBuffer(C.out_shape if C is not None else bufs[0][1].shape)
++def _processing_op(out_shape: Tuple[int], bufs: List[Tuple[str, GPUBuffer]]=[], code:str="acc", C=None):
++  ret = GPUBuffer(out_shape)
+   options = []
+ 
+   if C is not None:
+-    ints = ''.join(f"int {x} = {getattr(C, x)};" for x in ["H", "W", "ys", "xs", "dx", "dy", "px", "py"] + (["cin"] if C.cin == 1 else []))
+-    params = [(f"int {x}", getattr(C, x)) for x in ["groups", "rcout", "oy", "ox", "iy", "ix"] + (["cin"] if C.cin > 1 else [])]
++    ints = ''.join(f"int {x} = {getattr(C, x)};" for x in ["H", "W", "ys", "xs", "dx", "dy", "px", "py", "groups", "rcout", "cin"])
++    params = [(f"int {x}", getattr(C, x)) for x in ["oy", "ox", "iy", "ix"]]
+     if C.px == 0 and C.py == 0: options.append("-DALLVALID")
+     if C.oy == 1 and C.ox == 1: options.append("-DONEBYONE")
+     global_size = [C.bs*C.cout, C.oy, C.ox]
+@@ -88,9 +88,9 @@ def _processing_op(bufs: List[Tuple[str, GPUBuffer]]=[], code:str="acc", C=None)
+     """+ints+"""
+ 
+ #ifndef NOCONV
+-    int B = get_global_id(0)/(groups*rcout);  // range 0-bs
+-    int g = (get_global_id(0)/rcout)%groups;
+-    int c = get_global_id(0) % rcout;
++    int B = gid/(groups*rcout);  // range 0-bs
++    int g = (gid/rcout)%groups;
++    int c = gid % rcout;
+ 
+ #ifdef ONEBYONE
+     int Y = 0;
+@@ -133,8 +133,8 @@ code_for_op = {
+   BinaryOps.ADD: "(A+B)", BinaryOps.SUB: "(A-B)", BinaryOps.MUL: "(A*B)", BinaryOps.DIV: "(B/A)", BinaryOps.POW: "pow(A,B)", BinaryOps.CMPEQ: "(A==B)",
+ }
+ 
+-def unary_op(op, x): return _processing_op([("A", x)], code_for_op[op])
+-def binary_op(op, x, y): return _processing_op([("A", x), ("B", y)], code_for_op[op])
++def unary_op(op, x): return _processing_op(x.shape, [("A", x)], code_for_op[op])
++def binary_op(op, x, y): return _processing_op(x.shape, [("A", x), ("B", y)], code_for_op[op])
+ def contiguous(x:GPUBuffer): return x if x.st.contiguous else unary_op(UnaryOps.NOOP, x)
+ 
+ def movement_op(op, x, arg):
+@@ -144,7 +144,7 @@ def movement_op(op, x, arg):
+ 
+ def processing_op(op, x, w, C):
+   assert op == ProcessingOps.CONV, f"{op} isn't supported"
+-  return _processing_op([("input", contiguous(x)), ("weight", contiguous(w))], "acc", C)
++  return _processing_op(C.out_shape, [("input", contiguous(x)), ("weight", contiguous(w))], "acc", C)
+ 
+ def reduce_op(op, x, new_shape):
+   ret = GPUBuffer(new_shape)
+diff --git a/tinygrad/llops/ops_lazy.py b/tinygrad/llops/ops_lazy.py
+new file mode 120000
+index 000000000..5c6c18f9d
+--- /dev/null
++++ b/tinygrad/llops/ops_lazy.py
+@@ -0,0 +1 @@
++../../accel/lazy/ops_lazy.py
+\ No newline at end of file
+diff --git a/tinygrad/mlops.py b/tinygrad/mlops.py
+index f583401da..9237dac38 100644
+--- a/tinygrad/mlops.py
++++ b/tinygrad/mlops.py
+@@ -6,10 +6,12 @@ from tinygrad.tensor import Function
+ # ************* unary ops *************
+ 
+ class _UnaryOp(Function):
++  @staticmethod
+   def forward(ctx, input):
+     ctx.save_for_backward(input)
+     return ctx.unary_op(ctx.fop, input)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     input, = ctx.saved_tensors
+     return ctx.binary_op(ctx.bop, input, grad_output)
+@@ -17,6 +19,7 @@ class _UnaryOp(Function):
+ class ReLU(_UnaryOp):
+   fop = UnaryOps.RELU
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     input, = ctx.saved_tensors
+     ret = ctx.unary_op(UnaryOps.SIGN, input)
+@@ -28,6 +31,7 @@ class Log(_UnaryOp):
+   bop = BinaryOps.DIV
+ 
+ class Exp(_UnaryOp):
++  @staticmethod
+   def forward(ctx, input):
+     ret = ctx.unary_op(UnaryOps.EXP, input)
+     ctx.save_for_backward(ret)   # we save the output here, not the input
+@@ -38,20 +42,24 @@ class Exp(_UnaryOp):
+ # ************* reduce ops *************
+ 
+ class Sum(Function):
++  @staticmethod
+   def forward(ctx, input, axis=None):
+     ctx.save_for_backward(input.shape)
+     return ctx.reduce_op(ReduceOps.SUM, input, reduce_shape(input.shape, axis))
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     shape_input, = ctx.saved_tensors
+     return ctx.movement_op(MovementOps.EXPAND, grad_output, shape_input)
+ 
+ class Max(Function):
++  @staticmethod
+   def forward(ctx, input, axis=None):
+     ret = ctx.reduce_op(ReduceOps.MAX, input, reduce_shape(input.shape, axis))
+     ctx.save_for_backward(input, ret)
+     return ret
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     input, ret = ctx.saved_tensors
+ 
+@@ -69,26 +77,32 @@ class Max(Function):
+ # ************* binary ops *************
+ 
+ class Add(Function):
++  @staticmethod
+   def forward(ctx, x, y):
+     return ctx.binary_op(BinaryOps.ADD, x, y)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     return grad_output if ctx.needs_input_grad[0] else None, \
+            grad_output if ctx.needs_input_grad[1] else None
+ 
+ class Sub(Function):
++  @staticmethod
+   def forward(ctx, x, y):
+     return ctx.binary_op(BinaryOps.SUB, x, y)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     return grad_output if ctx.needs_input_grad[0] else None, \
+            ctx.unary_op(UnaryOps.NEG, grad_output) if ctx.needs_input_grad[1] else None
+ 
+ class Mul(Function):
++  @staticmethod
+   def forward(ctx, x, y):
+     ctx.save_for_backward(x, y)
+     return ctx.binary_op(BinaryOps.MUL, x, y)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     x,y = ctx.saved_tensors
+     grad_x = ctx.binary_op(BinaryOps.MUL, y, grad_output) if ctx.needs_input_grad[0] else None
+@@ -96,11 +110,13 @@ class Mul(Function):
+     return grad_x, grad_y
+ 
+ class Pow(Function):
++  @staticmethod
+   def forward(ctx, x, y):
+     ret = ctx.binary_op(BinaryOps.POW, x, y)
+     ctx.save_for_backward(x, y, ret)
+     return ret
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     x,y,powxy = ctx.saved_tensors
+     grad_x, grad_y = None, None
+@@ -117,48 +133,58 @@ class Pow(Function):
+ 
+ # NOTE: this is sum in reverse
+ class Expand(Function):
++  @staticmethod
+   def forward(ctx, x, shape):
+     ctx.save_for_backward(x.shape)
+     return ctx.movement_op(MovementOps.EXPAND, x, shape)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     in_shape, = ctx.saved_tensors
+     return ctx.reduce_op(ReduceOps.SUM, grad_output, in_shape)
+ 
+ class Flip(Function):
++  @staticmethod
+   def forward(ctx, x, axis):
+     ctx.save_for_backward(axis)
+     return ctx.movement_op(MovementOps.FLIP, x, axis)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     axis, = ctx.saved_tensors
+     return ctx.movement_op(MovementOps.FLIP, grad_output, axis)
+ 
+ class Reshape(Function):
++  @staticmethod
+   def forward(ctx, x, shape):
+     ctx.save_for_backward(x.shape)
+     shape = tuple(-prod(x.shape) // prod(shape) if s == -1 else s for s in shape)
+     return ctx.movement_op(MovementOps.RESHAPE, x, shape)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     in_shape, = ctx.saved_tensors
+     return ctx.movement_op(MovementOps.RESHAPE, grad_output, in_shape)
+ 
+ class Permute(Function):
++  @staticmethod
+   def forward(ctx, x, order=(1,0)):
+     ctx.save_for_backward(order)
+     return ctx.movement_op(MovementOps.PERMUTE, x, order)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     order, = ctx.saved_tensors
+     norder = np.argsort(order).tolist()
+     return ctx.movement_op(MovementOps.PERMUTE, grad_output, norder)
+ 
+ class Slice(Function):
++  @staticmethod
+   def forward(ctx, x, arg=None):
+     ctx.save_for_backward(x.shape, arg)
+     return ctx.movement_op(MovementOps.SLICE, x, arg)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     shape, arg = ctx.saved_tensors
+     narg = [(0-p[0], grad_output.shape[i]+(shape[i]-p[1])) for i,p in enumerate(arg)]
+@@ -167,11 +193,13 @@ class Slice(Function):
+ # ************* processing ops *************
+ 
+ class Conv2D(Function):
++  @staticmethod
+   def forward(ctx, x, w, stride=1, groups=1, dilation=1, padding=0):
+     C = get_conv_args(x.shape, w.shape, stride, groups, dilation=dilation, padding=padding)
+     ctx.save_for_backward(x,w,C)
+     return ctx.processing_op(ProcessingOps.CONV, x, w, C)
+ 
++  @staticmethod
+   def backward(ctx, grad_output):
+     x, w, C = ctx.saved_tensors
+     dx, dw = None, None
+diff --git a/tinygrad/ops.py b/tinygrad/ops.py
+index 19e2da867..79f25233f 100644
+--- a/tinygrad/ops.py
++++ b/tinygrad/ops.py
+@@ -1,13 +1,9 @@
+-# TODO: move Device to here and proxy buffer call
+ from enum import Enum
+ UnaryOps = Enum("UnaryOps", ["NOOP", "RELU", "EXP", "LOG", "NEG", "SIGN"])
+ BinaryOps = Enum("BinaryOps", ["ADD", "SUB", "MUL", "DIV", "POW", "CMPEQ"])
+ ReduceOps = Enum("ReduceOps", ["SUM", "MAX"])
+ MovementOps = Enum("MovementOps", ["RESHAPE", "PERMUTE", "SLICE", "EXPAND", "FLIP"])
+ ProcessingOps = Enum("ProcessingOps", ["CONV"])
+-LoadOps = Enum("LoadOps", ["FROMCPU"])
+-
+-from tinygrad.shapetracker import ShapeTracker
+ 
+ import os
+ DEBUG = int(os.getenv("DEBUG", "0"))
+@@ -38,7 +34,7 @@ def log_op(optype, op, ret, inp):
+         global_num_max += 1
+       return f"<<< {x.global_num} >>>"
+ 
+-    top_colors = {LoadOps: "#ffffff", UnaryOps: "#c0c0c0", ReduceOps: "#8080ff", BinaryOps: "#c0c0c0", MovementOps: "#80ff80", ProcessingOps: "#ff8080"}
++    top_colors = {UnaryOps: "#c0c0c0", ReduceOps: "#8080ff", BinaryOps: "#c0c0c0", MovementOps: "#80ff80", ProcessingOps: "#ff8080"}
+ 
+     for x in inp:
+       if not isinstance(op, list): op = [op]
+@@ -50,7 +46,7 @@ def log_op(optype, op, ret, inp):
+     st = getattr(ret, "st", None)
+     non_contiguous = st is not None and not st.contiguous
+     G.nodes[nm(ret)]['label'] = str(ret.shape)
+-    G.nodes[nm(ret)]['fillcolor'] = top_colors[optype] + ('80' if non_contiguous else '')
++    G.nodes[nm(ret)]['fillcolor'] = (top_colors[optype] + ('80' if non_contiguous else '')) if optype in top_colors else "#ffffff"
+     G.nodes[nm(ret)]['style'] = 'filled, dashed' if non_contiguous else 'filled'
+ 
+ class Ops:
+diff --git a/tinygrad/tensor.py b/tinygrad/tensor.py
+index 92b0a54a9..16c8904a7 100644
+--- a/tinygrad/tensor.py
++++ b/tinygrad/tensor.py
+@@ -372,11 +372,6 @@ class Tensor:
+ # An instantiation of the Function is the Context
+ from tinygrad.ops import Ops
+ class Function(Ops):
+-  def __new__(cls, *args, **kwargs):
+-    cls.forward = staticmethod(cls.forward)
+-    cls.backward = staticmethod(cls.backward)
+-    return super().__new__(cls)
+-
+   def __init__(self, device, *tensors):
+     self.device = device
+     self.parents = tensors
