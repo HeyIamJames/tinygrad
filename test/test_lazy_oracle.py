@@ -1,4 +1,3 @@
-# test/test_lazy_oracle.py
 import sys, types, importlib, numpy as np, pytest
 
 # ---------- Helpers to import ops_lazy only inside tests ----------
@@ -11,7 +10,7 @@ def import_ops_lazy_legacy_or_skip():
     try:
         return importlib.import_module("tinygrad.llops.ops_lazy")
     except ModuleNotFoundError:
-        raise pytest.skip.Exception("tinygrad.llops.ops_lazy not available on this commit")
+        pytest.skip("tinygrad.llops.ops_lazy not available on this commit")
 
 def import_ops_lazy_new_or_fail():
     """
